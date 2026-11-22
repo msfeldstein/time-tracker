@@ -9,23 +9,55 @@ struct CaptureOutcome: Sendable {
 }
 
 /// All writes go through here so the widget and Live Activity are refreshed after every change.
+///
+/// The store may not be openable yet (see `SharedStore`). Entry points that can run before it is
+/// (Lock Screen voice, Siri, Live Activity buttons) call `ensureReady()` and, if it's still closed,
+/// queue the command in `PendingCommandFile` instead of writing anywhere else. The queue is
+/// replayed with the original times the first time the store opens, before any new change.
 @MainActor
 final class EntryService {
     static let shared = EntryService()
 
-    let context: ModelContext
     let logger = Logger(subsystem: "TimeTracker", category: "EntryService")
 
     /// Called after every change; the app uses it to wake the AI worker.
     var onChange: (@MainActor () -> Void)?
 
-    private init() {
-        context = SharedStore.container.mainContext
+    /// True once the store is open and queued commands have been replayed. Stays true.
+    private(set) var isReady = false
+
+    /// What intents say when even the queue can't be written (restarted, not unlocked yet).
+    static let unlockOnceMessage = "Unlock your iPhone once after restarting, then try again."
+    /// What intents say when a command was queued.
+    static let queuedMessage = "Saved. It\u{2019}ll appear in Time Tracker when you unlock your iPhone."
+
+    private init() {}
+
+    /// The open store's context. Only valid once `isReady`: the UI is shown only after
+    /// `ensureReady()` succeeds, and everything else checks `isReady` or calls `ensureReady()`.
+    var context: ModelContext {
+        guard isReady, let container = SharedStore.containerIfAvailable() else {
+            preconditionFailure("EntryService used before the store was opened")
+        }
+        return container.mainContext
+    }
+
+    /// Opens the store if it can be opened now and replays queued commands. Returns false if the
+    /// store is still unavailable; call again later (e.g. after the phone is unlocked).
+    @discardableResult
+    func ensureReady() async -> Bool {
+        guard SharedStore.containerIfAvailable() != nil else { return false }
+        isReady = true
+        if drainPendingCommands() > 0 {
+            await refreshSurfaces()
+        }
+        return true
     }
 
     // MARK: - Reading
 
     func runningEntries() -> [TimeEntry] {
+        guard isReady else { return [] }
         let activity = EntryKind.activity.rawValue
         let descriptor = FetchDescriptor<TimeEntry>(
             predicate: #Predicate<TimeEntry> { $0.endedAt == nil && $0.kindRaw == activity },
@@ -34,7 +66,13 @@ final class EntryService {
         return (try? context.fetch(descriptor)) ?? []
     }
 
+    /// What's running, for the Live Activity. Falls back to the last snapshot while the store is closed.
+    func runningSnapshots() -> [RunningSnapshot] {
+        isReady ? runningEntries().map(RunningSnapshot.init) : RunningSnapshotFile.read()
+    }
+
     func findEntry(id: UUID) -> TimeEntry? {
+        guard isReady else { return nil }
         var descriptor = FetchDescriptor<TimeEntry>(predicate: #Predicate<TimeEntry> { $0.id == id })
         descriptor.fetchLimit = 1
         return try? context.fetch(descriptor).first
@@ -49,61 +87,140 @@ final class EntryService {
         guard !trimmed.isEmpty else {
             return CaptureOutcome(message: "I didn't catch anything.")
         }
-        let record = CaptureRecord(text: trimmed, capturedAt: date, source: source)
-        context.insert(record)
-        save()
+        return await perform(.capture(text: trimmed), source: source, at: date)
+    }
 
-        let message = interpret(record, commands: CommandParser.parse(trimmed))
-        save()
+    /// Siri "Start activity": the spoken parameter is the activity name, but tolerate "starting dishes".
+    func startFromIntent(_ spoken: String, source: EntrySource, at date: Date = Date()) async -> CaptureOutcome {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return CaptureOutcome(message: "What are you starting?") }
+        return await perform(.start(activity: trimmed), source: source, at: date)
+    }
+
+    /// Siri "Stop activity": with no name, stops the most recent one.
+    func stopFromIntent(_ spoken: String?, source: EntrySource, at date: Date = Date()) async -> CaptureOutcome {
+        let trimmed = spoken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return await perform(.stop(activity: trimmed.isEmpty ? nil : trimmed), source: source, at: date)
+    }
+
+    /// "Stop all activities" from Siri, Shortcuts or a Back Tap.
+    func stopAllFromIntent(source: EntrySource, at date: Date = Date()) async -> CaptureOutcome {
+        await perform(.stopAll, source: source, at: date)
+    }
+
+    private func perform(_ action: PendingCommand.Action, source: EntrySource, at date: Date) async -> CaptureOutcome {
+        guard await ensureReady() else {
+            return CaptureOutcome(message: enqueue(action, source: source, at: date) ? Self.queuedMessage : Self.unlockOnceMessage)
+        }
+        let message = apply(action, captureID: UUID(), source: source, at: date)
         await refreshSurfaces()
         return CaptureOutcome(message: message)
     }
 
-    /// Siri "Start activity": the spoken parameter is the activity name, but tolerate "starting dishes".
-    func startFromIntent(_ spoken: String, source: EntrySource) async -> CaptureOutcome {
-        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return CaptureOutcome(message: "What are you starting?") }
-        var commands = CommandParser.parse(trimmed).filter { if case .start = $0 { true } else { false } }
-        if commands.isEmpty {
-            let cleaned = CommandParser.cleanActivity(TextNormalizer.words(TextNormalizer.normalize(trimmed)))
-            commands = [.start(activity: cleaned.isEmpty ? trimmed : cleaned)]
-        }
-        return await record(text: trimmed, commands: commands, source: source)
-    }
-
-    /// Siri "Stop activity": with no name, stops the most recent one.
-    func stopFromIntent(_ spoken: String?, source: EntrySource) async -> CaptureOutcome {
-        let trimmed = spoken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if trimmed.isEmpty {
-            return await record(text: "stop", commands: [.stop(activity: nil)], source: source)
-        }
-        var commands = CommandParser.parse("stop \(trimmed)").filter {
-            switch $0 {
-            case .stop, .stopAll: true
-            default: false
+    /// Text to save as the transcript and the commands it means.
+    private func commands(for action: PendingCommand.Action) -> (text: String, commands: [ParsedCommand]) {
+        switch action {
+        case .capture(let text):
+            return (text, CommandParser.parse(text))
+        case .start(let spoken):
+            var commands = CommandParser.parse(spoken).filter { if case .start = $0 { true } else { false } }
+            if commands.isEmpty {
+                let cleaned = CommandParser.cleanActivity(TextNormalizer.words(TextNormalizer.normalize(spoken)))
+                commands = [.start(activity: cleaned.isEmpty ? spoken : cleaned)]
             }
+            return (spoken, commands)
+        case .stop(nil):
+            return ("stop", [.stop(activity: nil)])
+        case .stop(let spoken?):
+            var commands = CommandParser.parse("stop \(spoken)").filter {
+                switch $0 {
+                case .stop, .stopAll: true
+                default: false
+                }
+            }
+            if commands.isEmpty { commands = [.stop(activity: spoken)] }
+            return ("stop \(spoken)", commands)
+        case .stopAll:
+            return ("stop everything", [.stopAll])
+        case .stopEntry:
+            return ("", [])
         }
-        if commands.isEmpty { commands = [.stop(activity: trimmed)] }
-        return await record(text: "stop \(trimmed)", commands: commands, source: source)
     }
 
-    /// "Stop all activities" from Siri, Shortcuts or a Back Tap.
-    func stopAllFromIntent(source: EntrySource) async -> CaptureOutcome {
-        await record(text: "stop everything", commands: [.stopAll], source: source)
-    }
-
-    private func record(text: String, commands: [ParsedCommand], source: EntrySource) async -> CaptureOutcome {
-        let record = CaptureRecord(text: text, capturedAt: Date(), source: source)
+    /// Saves the transcript first, then applies what it means. Returns the message to show or say.
+    private func apply(_ action: PendingCommand.Action, captureID: UUID, source: EntrySource, at date: Date) -> String {
+        let (text, commands) = commands(for: action)
+        let record = CaptureRecord(text: text, capturedAt: date, source: source)
+        record.id = captureID
         context.insert(record)
         save()
         let message = interpret(record, commands: commands)
         save()
-        await refreshSurfaces()
-        return CaptureOutcome(message: message)
+        return message
+    }
+
+    // MARK: - Queue for when the store is closed
+
+    /// Returns false if even the queue can't be written (before the first unlock after a restart).
+    private func enqueue(_ action: PendingCommand.Action, source: EntrySource, at date: Date) -> Bool {
+        do {
+            try PendingCommandFile.append(PendingCommand(action: action, source: source.rawValue, createdAt: date))
+            return true
+        } catch {
+            logger.error("Store closed and couldn't queue the command: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    /// Replays queued commands oldest first; each leaves the queue only once it's saved in the store.
+    private func drainPendingCommands() -> Int {
+        let queued: [PendingCommand]
+        do {
+            queued = try PendingCommandFile.read()
+        } catch {
+            logger.error("Couldn't read queued commands: \(error.localizedDescription, privacy: .public)")
+            return 0
+        }
+        guard !queued.isEmpty else { return 0 }
+        let done = PendingCommandQueue.drain(
+            queued,
+            apply: replay,
+            remove: { command in
+                do {
+                    try PendingCommandFile.remove(id: command.id)
+                    return true
+                } catch {
+                    self.logger.error("Couldn't remove a replayed command: \(error.localizedDescription, privacy: .public)")
+                    return false
+                }
+            }
+        )
+        logger.info("Replayed \(done.count) of \(queued.count) queued commands")
+        return done.count
+    }
+
+    private func replay(_ command: PendingCommand) -> Bool {
+        let source = EntrySource(rawValue: command.source) ?? .siri
+        switch command.action {
+        case .stopEntry(let id):
+            if let entry = findEntry(id: id), entry.isRunning {
+                entry.endedAt = max(command.createdAt, entry.startedAt)
+            }
+        default:
+            // The capture keeps the command's id, so one saved just before a crash isn't added twice.
+            let id = command.id
+            var descriptor = FetchDescriptor<CaptureRecord>(predicate: #Predicate<CaptureRecord> { $0.id == id })
+            descriptor.fetchLimit = 1
+            if ((try? context.fetchCount(descriptor)) ?? 0) == 0 {
+                _ = apply(command.action, captureID: id, source: source, at: command.createdAt)
+            }
+        }
+        return saveReportingSuccess()
     }
 
     /// Finishes interpreting transcripts that were saved but not processed (e.g. the app was killed mid-way).
     func reprocessPendingCaptures() async {
+        guard await ensureReady() else { return }
         let descriptor = FetchDescriptor<CaptureRecord>(
             predicate: #Predicate<CaptureRecord> { $0.interpretedAt == nil },
             sortBy: [SortDescriptor(\.capturedAt)]
@@ -190,6 +307,10 @@ final class EntryService {
     // MARK: - Direct edits (taps, Live Activity button, Today view)
 
     func stop(entryID: UUID, at date: Date = Date()) async {
+        guard await ensureReady() else {
+            _ = enqueue(.stopEntry(id: entryID), source: .liveActivity, at: date)
+            return
+        }
         guard let entry = findEntry(id: entryID), entry.isRunning else { return }
         entry.endedAt = max(date, entry.startedAt)
         save()
@@ -266,6 +387,8 @@ final class EntryService {
     // MARK: - Side effects
 
     func refreshSurfaces() async {
+        // Never publish "nothing running" just because the store isn't open.
+        guard isReady else { return }
         let running = runningEntries().map(RunningSnapshot.init)
         RunningSnapshotFile.write(running)
         WidgetCenter.shared.reloadAllTimelines()
@@ -274,12 +397,19 @@ final class EntryService {
     }
 
     func save() {
-        guard context.hasChanges else { return }
+        saveReportingSuccess()
+    }
+
+    @discardableResult
+    private func saveReportingSuccess() -> Bool {
+        guard context.hasChanges else { return true }
         do {
             try context.save()
+            return true
         } catch {
             // Changes stay in the context and autosave retries; log so it shows in Console.
             logger.fault("Save failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 }

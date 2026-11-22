@@ -108,15 +108,16 @@ struct SettingsView: View {
             }
 
             Section("Storage") {
-                switch SharedStore.loaded.location {
+                switch SharedStore.location {
                 case .appGroup:
                     Label("Saved on this iPhone", systemImage: "internaldrive")
-                case .appSandbox:
-                    Label("Saved on this iPhone, but widgets can\u{2019}t see it (App Group not set up)", systemImage: "exclamationmark.triangle.fill")
+                case .appSandboxFallback:
+                    Label("Saved on this iPhone, but widgets and Lock Screen actions can\u{2019}t see it (App Group not set up)", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                case .inMemory:
-                    Label("Storage failed to open. Entries won\u{2019}t be kept after the app closes.", systemImage: "xmark.octagon.fill")
-                        .foregroundStyle(.red)
+                case nil:
+                    // Not reachable in practice: the app only shows its screens once the store is open.
+                    Label("Storage isn\u{2019}t open yet", systemImage: "lock.fill")
+                        .foregroundStyle(.secondary)
                 }
             }
 

@@ -47,6 +47,13 @@ enum LockedVoiceCapture {
         defer { isRunning = false }
 
         let service = EntryService.shared
+        // If the store can't be opened (locked, older `complete`-protected files) the transcript is
+        // queued for later, but right after a restart even the queue is locked away: say so before
+        // recording anything.
+        let storeIsOpen = await service.ensureReady()
+        if !storeIsOpen, !PendingCommandFile.isWritable() {
+            return EntryService.unlockOnceMessage
+        }
         // Any transcript left over from an interrupted session is finished first.
         await service.reprocessPendingCaptures()
 
@@ -118,6 +125,6 @@ enum LockedVoiceCapture {
     }
 
     private static func snapshots() -> [RunningSnapshot] {
-        EntryService.shared.runningEntries().map(RunningSnapshot.init)
+        EntryService.shared.runningSnapshots()
     }
 }

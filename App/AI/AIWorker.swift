@@ -106,6 +106,8 @@ final class AIWorker {
     }
 
     private func runOnce() async {
+        // Only started once the store is open, but never touch a closed store.
+        guard store.isReady else { return }
         // Local work, always (works offline and without a key).
         store.applyCachedCategories()
         store.refreshLocalStopSuggestions()

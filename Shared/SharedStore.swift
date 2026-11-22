@@ -1,62 +1,89 @@
 import Foundation
 import SwiftData
+import TimeTrackerCore
 import os
 
 /// The single SwiftData container, stored in the App Group so the widget extension reads the same data.
+///
+/// Opening is retried, not decided once per process: iOS can launch the app before the phone has
+/// been unlocked after a restart (prewarming, Lock Screen intents, Siri, Live Activity buttons),
+/// and a store created by an older build may still be `complete`-protected and unreadable whenever
+/// the phone is locked. Only a successful open is cached. When the App Group exists, its store is
+/// the only one ever used: no in-memory or sandbox fallback, and an existing store is never
+/// deleted, replaced or recreated because it couldn't be opened.
+@MainActor
 enum SharedStore {
-    enum Location: Sendable, Equatable {
-        case appGroup
-        /// App Group entitlement missing (signing misconfigured). Data is safe but widgets can't see it.
-        case appSandbox
-        /// Disk store failed to open. Data will NOT survive a restart; shown as a warning in Settings.
-        case inMemory
-    }
-
-    struct Loaded: Sendable {
+    struct Opened {
         let container: ModelContainer
-        let location: Location
+        let location: StoreLocationKind
     }
 
     static var schema: Schema { Schema([TimeEntry.self, CaptureRecord.self, CategoryAssignment.self, AIInterpretation.self, SummaryCache.self]) }
-    static let loaded: Loaded = load()
 
-    static var container: ModelContainer { loaded.container }
+    private static var opened: Opened?
+    /// Why the last attempt failed, for Settings and logs. Nil once open.
+    private(set) static var lastFailure: StoreUnavailableReason?
 
     private static let logger = Logger(subsystem: "TimeTracker", category: "Store")
 
-    private static func load() -> Loaded {
-        if let groupID = AppConfig.appGroupID,
-           let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
-            let url = groupURL.appending(path: "TimeTracker.store")
-            do {
-                let config = ModelConfiguration("TimeTracker", schema: schema, url: url, cloudKitDatabase: .none)
-                DataProtection.allowAccessWhileLocked(store: url)
-                let container = try ModelContainer(for: schema, configurations: [config])
-                DataProtection.allowAccessWhileLocked(store: url)
-                return Loaded(container: container, location: .appGroup)
-            } catch {
-                logger.error("Failed to open App Group store: \(error.localizedDescription, privacy: .public)")
+    /// Where the open store lives, or nil if it isn't open (yet).
+    static var location: StoreLocationKind? { opened?.location }
+
+    /// The container if it's open or can be opened now; nil means "try again later" (usually after
+    /// the phone is unlocked). Cheap to call repeatedly once open.
+    static func containerIfAvailable() -> ModelContainer? {
+        if let opened { return opened.container }
+
+        let groupStore = AppConfig.appGroupID
+            .flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }?
+            .appending(path: "TimeTracker.store")
+        if groupStore == nil {
+            logger.fault("App Group container unavailable; check the App Groups capability and APP_GROUP_ID. Using the app sandbox store.")
+        }
+
+        let result = StoreOpening.resolve(
+            appGroupStore: groupStore,
+            sandboxStore: {
+                ModelConfiguration("TimeTracker", schema: schema, groupContainer: .none, cloudKitDatabase: .none).url
+            },
+            fileState: fileState,
+            open: { url, kind in
+                let config = switch kind {
+                case .appGroup:
+                    ModelConfiguration("TimeTracker", schema: schema, url: url, cloudKitDatabase: .none)
+                case .appSandboxFallback:
+                    ModelConfiguration("TimeTracker", schema: schema, groupContainer: .none, cloudKitDatabase: .none)
+                }
+                return try ModelContainer(for: schema, configurations: [config])
             }
-        } else {
-            logger.error("App Group container unavailable; check the App Groups capability and APP_GROUP_ID.")
-        }
+        )
 
-        do {
-            let config = ModelConfiguration("TimeTracker", schema: schema, groupContainer: .none, cloudKitDatabase: .none)
-            let container = try ModelContainer(for: schema, configurations: [config])
-            DataProtection.allowAccessWhileLocked(store: config.url)
-            return Loaded(container: container, location: .appSandbox)
-        } catch {
-            logger.fault("Failed to open local store: \(error.localizedDescription, privacy: .public)")
+        switch result {
+        case .opened(let container, let kind):
+            if let url = container.configurations.first?.url {
+                // Opened, so the phone is unlocked: move the files to a class Lock Screen intents can read.
+                DataProtection.allowAccessWhileLocked(store: url)
+            }
+            opened = Opened(container: container, location: kind)
+            lastFailure = nil
+            logger.info("Store opened (\(String(describing: kind), privacy: .public))")
+            return container
+        case .unavailable(let reason):
+            lastFailure = reason
+            logger.error("Store not available yet, will retry: \(String(describing: reason), privacy: .public)")
+            return nil
         }
+    }
 
+    /// Checks a file without opening it as a database, so Core Data never sees an unreadable store.
+    private static func fileState(_ url: URL) -> StoreFileState {
+        guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) else { return .missing }
         do {
-            let config = ModelConfiguration(
-                "TimeTracker", schema: schema, isStoredInMemoryOnly: true, groupContainer: .none, cloudKitDatabase: .none
-            )
-            return Loaded(container: try ModelContainer(for: schema, configurations: [config]), location: .inMemory)
+            let handle = try FileHandle(forReadingFrom: url)
+            try handle.close()
+            return .readable
         } catch {
-            fatalError("Could not create any SwiftData container: \(error)")
+            return .unreadable
         }
     }
 }
@@ -121,5 +148,64 @@ enum RunningSnapshotFile {
     static func read() -> [RunningSnapshot] {
         guard let url, let data = try? Data(contentsOf: url) else { return [] }
         return (try? JSONDecoder().decode([RunningSnapshot].self, from: data)) ?? []
+    }
+}
+
+/// Commands that arrived while the store couldn't be opened (see `SharedStore`), as JSON in the App
+/// Group with an explicit `completeUntilFirstUserAuthentication` class so it's writable from the
+/// Lock Screen. Right after a restart, before the first unlock, even this file is unavailable and
+/// `append` throws. Every change is a whole-file read-modify-write with an atomic replace, on the
+/// main actor, so a crash leaves either the old or the new queue.
+@MainActor
+enum PendingCommandFile {
+    private static let logger = Logger(subsystem: "TimeTracker", category: "PendingCommands")
+
+    private static var url: URL? {
+        guard let groupID = AppConfig.appGroupID,
+              let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
+        else { return nil }
+        return groupURL.appending(path: "PendingCommands.json")
+    }
+
+    /// Fails when the App Group is missing, the file can't be read yet, or it's damaged.
+    static func read() throws -> [PendingCommand] {
+        guard let url else { throw CocoaError(.fileNoSuchFile) }
+        guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) else { return [] }
+        return try PendingCommandQueue.decode(Data(contentsOf: url))
+    }
+
+    static func append(_ command: PendingCommand) throws {
+        try update { PendingCommandQueue.appending(command, to: $0) }
+        logger.info("Queued a command until the store opens")
+    }
+
+    static func remove(id: UUID) throws {
+        try update { PendingCommandQueue.removing(id: id, from: $0) }
+    }
+
+    /// Whether a command could be queued right now (false before the first unlock after a restart).
+    static func isWritable() -> Bool {
+        guard let url else { return false }
+        if FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) {
+            return (try? read()) != nil
+        }
+        do {
+            try write([], to: url)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func update(_ change: ([PendingCommand]) -> [PendingCommand]) throws {
+        guard let url else { throw CocoaError(.fileNoSuchFile) }
+        // `read` throws rather than returning [] for an unreadable or damaged file, so queued
+        // commands are never overwritten by a shorter list.
+        try write(change(read()), to: url)
+    }
+
+    private static func write(_ commands: [PendingCommand], to url: URL) throws {
+        try PendingCommandQueue.encode(commands)
+            .write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
